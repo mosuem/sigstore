@@ -71,7 +71,7 @@ final class SigstoreTufUpdater implements ffi.Finalizable {
     _sigstore_SigstoreTufUpdater_provide_error_mv1(_ffi, message._utf8AllocIn(temp.arena));
   }
 
-  /// Writes the verified `trusted_root.json` string after `poll` returns `true`.
+  /// Writes the verified `trusted_root.json` string after `poll` returns an empty string.
   ///
   /// Throws [SigstoreError] on failure.
   String takeResult() {
