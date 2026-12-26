@@ -242,10 +242,9 @@ pub mod ffi {
     pub struct SigstoreVerificationPolicy {
         pub expected_identity: Option<String>,
         pub expected_issuer: Option<String>,
-        pub offline: bool,
         pub is_staging: bool,
-        pub custom_trusted_root: Option<String>,
-        pub public_key_pem: Option<String>,
+        pub custom_trusted_root: Option<sigstore_trust_root::TrustedRoot>,
+        pub public_key: Option<sigstore_types::DerPublicKey>,
     }
 
     // Helper: Diplomat passes empty Dart strings (`""`) for optional string parameters;
@@ -260,12 +259,12 @@ pub mod ffi {
     impl SigstoreVerificationPolicy {
         /// Creates a new verification policy.
         ///
-        /// - `expected_identity`: Expected certificate subject (SAN email or URI). If empty, identity is not restricted.
-        /// - `expected_issuer`: Expected OIDC issuer URL (e.g. `https://token.actions.githubusercontent.com`). If empty, issuer is not restricted.
-        /// - `offline`: Whether to perform verification offline without network access.
+        /// - `expected_identity`: Expected certificate subject (SAN email or URI). If empty, identity is not restricted. Cannot be combined with `public_key_pem`.
+        /// - `expected_issuer`: Expected OIDC issuer URL (e.g. `https://token.actions.githubusercontent.com`). If empty, issuer is not restricted. Cannot be combined with `public_key_pem`.
+        /// - `offline`: Retained for compatibility. Verification is always performed offline against the configured trusted root and bundle proofs.
         /// - `is_staging`: Whether to verify against Sigstore's staging environment instead of production.
         /// - `trusted_root_json`: Optional custom trusted root JSON string. If empty, the default Sigstore root is used.
-        /// - `public_key_pem`: Optional PEM-encoded public key for verifying bundles created with pre-shared keys.
+        /// - `public_key_pem`: Optional PEM-encoded public key for verifying bundles created with pre-shared keys. Cannot be combined with `expected_identity` or `expected_issuer`.
         pub fn create(
             expected_identity: &DiplomatStr,
             expected_issuer: &DiplomatStr,
@@ -274,13 +273,39 @@ pub mod ffi {
             trusted_root_json: &DiplomatStr,
             public_key_pem: &DiplomatStr,
         ) -> Result<Box<SigstoreVerificationPolicy>, SigstoreError> {
+            let _ = offline;
+            let expected_identity = opt_str(expected_identity);
+            let expected_issuer = opt_str(expected_issuer);
+            let public_key_pem = opt_str(public_key_pem);
+
+            if public_key_pem.is_some()
+                && (expected_identity.is_some() || expected_issuer.is_some())
+            {
+                return Err(SigstoreError::VerificationFailed);
+            }
+
+            let custom_trusted_root = match opt_str(trusted_root_json) {
+                Some(json) => Some(
+                    sigstore_trust_root::TrustedRoot::from_json(&json)
+                        .map_err(|_| SigstoreError::VerificationFailed)?,
+                ),
+                None => None,
+            };
+
+            let public_key = match public_key_pem {
+                Some(pem) => Some(
+                    sigstore_types::DerPublicKey::from_pem(&pem)
+                        .map_err(|_| SigstoreError::VerificationFailed)?,
+                ),
+                None => None,
+            };
+
             Ok(Box::new(SigstoreVerificationPolicy {
-                expected_identity: opt_str(expected_identity),
-                expected_issuer: opt_str(expected_issuer),
-                offline,
+                expected_identity,
+                expected_issuer,
                 is_staging,
-                custom_trusted_root: opt_str(trusted_root_json),
-                public_key_pem: opt_str(public_key_pem),
+                custom_trusted_root,
+                public_key,
             }))
         }
     }
@@ -382,21 +407,20 @@ pub mod ffi {
             policy: &SigstoreVerificationPolicy,
         ) -> Result<Box<SigstoreVerificationResult>, SigstoreError> {
             // 1. Select the TrustedRoot (Fulcio CAs, Rekor log keys, CTFE keys, TSA CAs):
-            //    either a custom JSON passed in the policy, or the embedded Sigstore staging /
-            //    production root.
-            let trusted_root = if let Some(ref custom_json) = policy.custom_trusted_root {
-                sigstore_trust_root::TrustedRoot::from_json(custom_json)
-                    .map_err(|_| SigstoreError::InvalidBundle)?
-            } else if policy.is_staging {
-                sigstore_trust_root::TrustedRoot::from_json(
-                    sigstore_trust_root::SIGSTORE_STAGING_TRUSTED_ROOT,
-                )
-                .map_err(|_| SigstoreError::InternalError)?
+            //    either a pre-parsed custom root from the policy, or the embedded Sigstore
+            //    staging / production root.
+            let default_root;
+            let trusted_root = if let Some(ref custom_root) = policy.custom_trusted_root {
+                custom_root
             } else {
-                sigstore_trust_root::TrustedRoot::from_json(
-                    sigstore_trust_root::SIGSTORE_PRODUCTION_TRUSTED_ROOT,
-                )
-                .map_err(|_| SigstoreError::InternalError)?
+                let root_json = if policy.is_staging {
+                    sigstore_trust_root::SIGSTORE_STAGING_TRUSTED_ROOT
+                } else {
+                    sigstore_trust_root::SIGSTORE_PRODUCTION_TRUSTED_ROOT
+                };
+                default_root = sigstore_trust_root::TrustedRoot::from_json(root_json)
+                    .map_err(|_| SigstoreError::InternalError)?;
+                &default_root
             };
 
             // 2. Wrap the input bytes either as a pre-hashed 32-byte SHA-256 digest or raw bytes.
@@ -409,14 +433,13 @@ pub mod ffi {
             };
 
             // 3. Perform full Sigstore verification:
-            //    - If `public_key_pem` is provided, verify against that static key + Rekor/TSA proofs.
+            //    - If `public_key` is provided, verify against that static key + Rekor/TSA proofs.
             //    - Otherwise, verify the Fulcio X.509 certificate chain, SCT, Rekor inclusion proof
             //      and checkpoint, RFC 3161 timestamps, OIDC identity/issuer, and artifact signature.
-            let res = if let Some(ref key_pem) = policy.public_key_pem {
-                let public_key = sigstore_types::DerPublicKey::from_pem(key_pem)
-                    .map_err(|_| SigstoreError::VerificationFailed)?;
-                let v_policy = sigstore_verify::PublicKeyVerificationPolicy::new(public_key);
-                sigstore_verify::verify(artifact, &bundle.0, &v_policy, &trusted_root)
+            let res = if let Some(ref public_key) = policy.public_key {
+                let v_policy =
+                    sigstore_verify::PublicKeyVerificationPolicy::new(public_key.clone());
+                sigstore_verify::verify(artifact, &bundle.0, &v_policy, trusted_root)
             } else {
                 let mut v_policy = sigstore_verify::VerificationPolicy::any_identity();
                 if let Some(ref id) = policy.expected_identity {
@@ -426,7 +449,7 @@ pub mod ffi {
                     v_policy = v_policy.require_issuer(iss.clone());
                 }
 
-                sigstore_verify::verify(artifact, &bundle.0, &v_policy, &trusted_root)
+                sigstore_verify::verify(artifact, &bundle.0, &v_policy, trusted_root)
             }
             .map_err(|_| SigstoreError::VerificationFailed)?;
 
