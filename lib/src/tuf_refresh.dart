@@ -33,6 +33,8 @@ final class SigstoreClient {
   /// - [policy]: The verification policy specifying expected identity, issuer,
   ///   and trusted root.
   ///
+  /// Throws [RangeError] if [artifactBytes] contains an element outside
+  /// `0..255`.
   /// Throws [SigstoreError] on failure.
   SigstoreVerificationResult verify(
     List<int> artifactBytes,
@@ -40,6 +42,7 @@ final class SigstoreClient {
     SigstoreBundle bundle,
     SigstoreVerificationPolicy policy,
   ) {
+    _validateBytes(artifactBytes, 'artifactBytes');
     ensureBoringInitialized();
     return SigstoreVerifier.verify(artifactBytes, isDigest, bundle, policy);
   }
@@ -81,7 +84,13 @@ final class SigstoreClient {
           final uri = Uri.parse(pendingUrl);
           final request = await client.getUrl(uri);
           final response = await request.close();
+          if (response.statusCode < 200 || response.statusCode >= 300) {
+            await _discardResponse(response);
+            updater.provideResponse(response.statusCode, const []);
+            continue;
+          }
           if (response.contentLength > maxBytes) {
+            await _discardResponse(response);
             updater.provideError(
               'Response content-length ${response.contentLength} '
               'exceeds max $maxBytes',
@@ -112,4 +121,23 @@ final class SigstoreClient {
       }
     }
   }
+}
+
+void _validateBytes(List<int> bytes, String name) {
+  if (bytes is Uint8List) return;
+  for (var i = 0; i < bytes.length; i++) {
+    final byte = bytes[i];
+    if (byte < 0 || byte > 255) {
+      throw RangeError.range(byte, 0, 255, '$name[$i]');
+    }
+  }
+}
+
+Future<void> _discardResponse(HttpClientResponse response) async {
+  final sub = response.listen(
+    (_) {},
+    onError: (Object _, StackTrace _) {},
+    cancelOnError: true,
+  );
+  await sub.cancel();
 }
