@@ -183,8 +183,86 @@ type TufRefreshFuture = Pin<Box<dyn Future<Output = Result<String, Error>>>>;
 /// Wrapped in `Mutex`es because Diplomat's `&self` methods require interior mutability (`RefCell`/`Mutex`).
 pub struct TufUpdaterInner {
     pub(crate) state: Arc<Mutex<TufBridgeState>>,
-    pub(crate) fut: Mutex<TufRefreshFuture>,
-    pub(crate) result: Mutex<Option<String>>,
+    pub(crate) fut: Mutex<Option<TufRefreshFuture>>,
+    pub(crate) result: Mutex<Option<Result<String, Error>>>,
+}
+
+/// Parses and normalizes an HTTP/HTTPS base URL for a TUF repository according
+/// to RFC 3986 (case-insensitive scheme and host, omitting default `:80`/`:443`
+/// ports, trimming trailing slashes, and rejecting whitespace, control
+/// characters, query strings, fragments, and invalid hosts/ports).
+fn normalize_tuf_base_url(raw: &str) -> Result<String, Error> {
+    if raw.bytes().any(|b| b <= 0x20 || b == 0x7f) || raw.contains('?') || raw.contains('#') {
+        return Err(Error::VerificationFailed);
+    }
+
+    let (scheme_raw, rest) = raw.split_once("://").ok_or(Error::VerificationFailed)?;
+    let scheme = scheme_raw.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return Err(Error::VerificationFailed);
+    }
+
+    let (authority, path_raw) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+
+    if authority.is_empty() || authority.contains('@') {
+        return Err(Error::VerificationFailed);
+    }
+
+    let (host_norm, port): (String, Option<u16>) =
+        if let Some(after_open) = authority.strip_prefix('[') {
+            let (addr, remainder) = after_open
+                .split_once(']')
+                .ok_or(Error::VerificationFailed)?;
+            if addr.is_empty() || addr.contains('[') || addr.contains(']') {
+                return Err(Error::VerificationFailed);
+            }
+            let port = if remainder.is_empty() {
+                None
+            } else if let Some(port_str) = remainder.strip_prefix(':') {
+                if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(Error::VerificationFailed);
+                }
+                Some(
+                    port_str
+                        .parse::<u16>()
+                        .map_err(|_| Error::VerificationFailed)?,
+                )
+            } else {
+                return Err(Error::VerificationFailed);
+            };
+            (format!("[{}]", addr.to_ascii_lowercase()), port)
+        } else {
+            if authority.contains('[') || authority.contains(']') {
+                return Err(Error::VerificationFailed);
+            }
+            match authority.split_once(':') {
+                Some((host, port_str)) => {
+                    if host.is_empty()
+                        || port_str.is_empty()
+                        || !port_str.bytes().all(|b| b.is_ascii_digit())
+                    {
+                        return Err(Error::VerificationFailed);
+                    }
+                    let port = port_str
+                        .parse::<u16>()
+                        .map_err(|_| Error::VerificationFailed)?;
+                    (host.to_ascii_lowercase(), Some(port))
+                }
+                None => (authority.to_ascii_lowercase(), None),
+            }
+        };
+
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    let port_suffix = match port {
+        Some(p) if p != default_port => format!(":{p}"),
+        _ => String::new(),
+    };
+    let path_norm = path_raw.trim_end_matches('/');
+
+    Ok(format!("{scheme}://{host_norm}{port_suffix}{path_norm}"))
 }
 
 // ============================================================================
@@ -381,6 +459,10 @@ pub mod ffi {
             bundle: &SigstoreBundle,
             policy: &SigstoreVerificationPolicy,
         ) -> Result<Box<SigstoreVerificationResult>, SigstoreError> {
+            if sigstore_crypto::try_default_provider().is_none() {
+                return Err(SigstoreError::InternalError);
+            }
+
             // 1. Select the TrustedRoot (Fulcio CAs, Rekor log keys, CTFE keys, TSA CAs):
             //    either a custom JSON passed in the policy, or the embedded Sigstore staging /
             //    production root.
@@ -447,21 +529,20 @@ pub mod ffi {
             tuf_mirror_url: &DiplomatStr,
             cache_dir: &DiplomatStr,
         ) -> Result<Box<SigstoreTufUpdater>, SigstoreError> {
+            if sigstore_crypto::try_default_provider().is_none() {
+                return Err(SigstoreError::InternalError);
+            }
+
             let mirror_str =
                 std::str::from_utf8(tuf_mirror_url).map_err(|_| SigstoreError::InternalError)?;
             let cache_str =
                 std::str::from_utf8(cache_dir).map_err(|_| SigstoreError::InternalError)?;
 
-            let base_url = if mirror_str.is_empty() {
+            let normalized_url = if mirror_str.is_empty() {
                 crate::DEFAULT_TUF_URL.to_string()
             } else {
-                mirror_str.to_string()
+                crate::normalize_tuf_base_url(mirror_str)?
             };
-            let normalized_url = base_url.trim_end_matches('/');
-
-            if !normalized_url.starts_with("http://") && !normalized_url.starts_with("https://") {
-                return Err(SigstoreError::VerificationFailed);
-            }
 
             // Choose the initial TUF `root.json` trust anchor to bootstrap root rotation:
             // known Sigstore mirrors use their embedded `1.root.json`, while custom mirrors
@@ -486,7 +567,7 @@ pub mod ffi {
             }));
 
             let repo = crate::BridgeRepository {
-                base_url,
+                base_url: normalized_url,
                 state: state.clone(),
             };
 
@@ -529,7 +610,7 @@ pub mod ffi {
 
             Ok(Box::new(SigstoreTufUpdater(crate::TufUpdaterInner {
                 state,
-                fut: Mutex::new(fut),
+                fut: Mutex::new(Some(fut)),
                 result: Mutex::new(None),
             })))
         }
@@ -542,15 +623,28 @@ pub mod ffi {
             // calls `provide_response` + `poll` again.
             let waker = Waker::noop();
             let mut cx = Context::from_waker(waker);
-            let mut fut = self.0.fut.lock().unwrap();
+            let mut fut_guard = self.0.fut.lock().unwrap();
+            let Some(fut) = fut_guard.as_mut() else {
+                return match self.0.result.lock().unwrap().as_ref() {
+                    Some(Ok(_)) => Ok(()),
+                    Some(Err(e)) => Err((*e).into()),
+                    None => Err(SigstoreError::InternalError),
+                };
+            };
             match fut.as_mut().poll(&mut cx) {
                 Poll::Ready(Ok(trusted_root_json)) => {
-                    // The TUF workflow finished! Store the verified JSON so Dart can retrieve it
-                    // via `take_result()`, and leave `write` empty (`""`) to signal completion.
-                    *self.0.result.lock().unwrap() = Some(trusted_root_json);
+                    // The TUF workflow finished! Drop the future so subsequent polls cannot
+                    // resume a completed async state machine, store the verified JSON for
+                    // `take_result()`, and leave `write` empty (`""`) to signal completion.
+                    *fut_guard = None;
+                    *self.0.result.lock().unwrap() = Some(Ok(trusted_root_json));
                     Ok(())
                 }
-                Poll::Ready(Err(e)) => Err(e.into()),
+                Poll::Ready(Err(e)) => {
+                    *fut_guard = None;
+                    *self.0.result.lock().unwrap() = Some(Err(e));
+                    Err(e.into())
+                }
                 Poll::Pending => {
                     // The future paused on `BridgeFetchFuture`: write the URL it needs Dart to
                     // fetch into `write`.
@@ -593,10 +687,12 @@ pub mod ffi {
             st.response = Some(Err(sigstore_tuf::Error::transport(msg.to_string())));
         }
 
-        /// Writes the verified `trusted_root.json` string after `poll` returns `true`.
+        /// Writes the verified `trusted_root.json` string after `poll` returns an empty string.
         pub fn take_result(&self, write: &mut DiplomatWrite) -> Result<(), SigstoreError> {
             let res_guard = self.0.result.lock().unwrap();
-            let res = res_guard.as_deref().ok_or(SigstoreError::InternalError)?;
+            let Some(Ok(res)) = res_guard.as_ref() else {
+                return Err(SigstoreError::InternalError);
+            };
             write!(write, "{}", res).map_err(|_| SigstoreError::InternalError)?;
             Ok(())
         }
@@ -624,7 +720,7 @@ pub mod ffi {
 
 /// Internal Rust error type converted to [`ffi::SigstoreError`] across the Diplomat FFI boundary
 /// via `#[diplomat::enum_convert(crate::Error)]`.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
     #[error("Invalid bundle")]
     InvalidBundle,
@@ -632,4 +728,69 @@ pub enum Error {
     VerificationFailed,
     #[error("Internal error")]
     InternalError,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_tuf_base_url_accepts_valid_rfc3986_urls() {
+        assert_eq!(
+            normalize_tuf_base_url("HTTPS://tuf-repo-cdn.sigstore.dev").unwrap(),
+            DEFAULT_TUF_URL
+        );
+        assert_eq!(
+            normalize_tuf_base_url("https://TUF-REPO-CDN.SIGSTAGE.DEV").unwrap(),
+            STAGING_TUF_URL
+        );
+        assert_eq!(
+            normalize_tuf_base_url("https://tuf-repo-cdn.sigstage.dev:443/").unwrap(),
+            STAGING_TUF_URL
+        );
+        assert_eq!(
+            normalize_tuf_base_url("https://TUF-REPO.GITHUB.COM:443///").unwrap(),
+            GITHUB_TUF_URL
+        );
+        assert_eq!(
+            normalize_tuf_base_url("HTTP://127.0.0.1:80/mirror/").unwrap(),
+            "http://127.0.0.1/mirror"
+        );
+        assert_eq!(
+            normalize_tuf_base_url("http://127.0.0.1:8080/mirror/").unwrap(),
+            "http://127.0.0.1:8080/mirror"
+        );
+        assert_eq!(
+            normalize_tuf_base_url("http://[::1]:8080/").unwrap(),
+            "http://[::1]:8080"
+        );
+        assert_eq!(
+            normalize_tuf_base_url("https://[2001:DB8::1]:443").unwrap(),
+            "https://[2001:db8::1]"
+        );
+    }
+
+    #[test]
+    fn normalize_tuf_base_url_rejects_invalid_urls() {
+        for bad in [
+            "not-a-url",
+            "ftp://tuf-repo-cdn.sigstore.dev",
+            "https://",
+            "http://",
+            "https://foo bar",
+            "https://[::1",
+            "https://[]",
+            "https://example.com:",
+            "https://example.com:abc",
+            "https://example.com:99999",
+            "https://tuf-repo-cdn.sigstore.dev?foo=bar",
+            "https://tuf-repo-cdn.sigstore.dev#frag",
+            "https://user@example.com",
+        ] {
+            assert!(
+                normalize_tuf_base_url(bad).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
+    }
 }
