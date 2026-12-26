@@ -30,12 +30,12 @@ final class SigstoreVerificationPolicy implements ffi.Finalizable {
 
   /// Creates a new verification policy.
   ///
-  /// - `expected_identity`: Expected certificate subject (SAN email or URI). If empty, identity is not restricted.
-  /// - `expected_issuer`: Expected OIDC issuer URL (e.g. `https://token.actions.githubusercontent.com`). If empty, issuer is not restricted.
-  /// - `offline`: Whether to perform verification offline without network access.
+  /// - `expected_identity`: Expected certificate subject (SAN email or URI). If empty, identity is not restricted. Cannot be combined with `public_key_pem`.
+  /// - `expected_issuer`: Expected OIDC issuer URL (e.g. `https://token.actions.githubusercontent.com`). If empty, issuer is not restricted. Cannot be combined with `public_key_pem`.
+  /// - `offline`: Retained for compatibility. Verification is always performed offline against the configured trusted root and bundle proofs.
   /// - `is_staging`: Whether to verify against Sigstore's staging environment instead of production.
   /// - `trusted_root_json`: Optional custom trusted root JSON string. If empty, the default Sigstore root is used.
-  /// - `public_key_pem`: Optional PEM-encoded public key for verifying bundles created with pre-shared keys.
+  /// - `public_key_pem`: Optional PEM-encoded public key for verifying bundles created with pre-shared keys. Cannot be combined with `expected_identity` or `expected_issuer`.
   ///
   /// Throws [SigstoreError] on failure.
   static SigstoreVerificationPolicy create(String expectedIdentity, String expectedIssuer, bool offline, bool isStaging, String trustedRootJson, String publicKeyPem) {

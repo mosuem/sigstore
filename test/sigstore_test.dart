@@ -107,5 +107,92 @@ void main() {
         tempDir.deleteSync(recursive: true);
       }
     });
+
+    test(
+      'SigstoreVerificationPolicy.create rejects invalid trustedRootJson '
+      'with verificationFailed',
+      () {
+        expect(
+          () => SigstoreVerificationPolicy.create(
+            '',
+            '',
+            true,
+            false,
+            'not-valid-json',
+            '',
+          ),
+          throwsA(equals(SigstoreError.verificationFailed)),
+        );
+      },
+    );
+
+    test(
+      'SigstoreVerificationPolicy.create rejects invalid publicKeyPem '
+      'with verificationFailed',
+      () {
+        expect(
+          () => SigstoreVerificationPolicy.create(
+            '',
+            '',
+            true,
+            false,
+            '',
+            'not-a-valid-pem',
+          ),
+          throwsA(equals(SigstoreError.verificationFailed)),
+        );
+      },
+    );
+
+    test(
+      'SigstoreVerificationPolicy.create rejects combining publicKeyPem '
+      'with expectedIdentity or expectedIssuer',
+      () {
+        const samplePubKeyPem =
+            '-----BEGIN PUBLIC KEY-----\n'
+            'MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE22S1j/NkEXzBPQAuamHXLpwx+RPn\n'
+            'nzZQl/pkEZ8xorvKnzujCS1mVTBo9kBxmYWo2DHtyVyfgnuOqVTzLYmhow==\n'
+            '-----END PUBLIC KEY-----\n';
+
+        // Standalone public key without identity/issuer succeeds.
+        expect(
+          SigstoreVerificationPolicy.create(
+            '',
+            '',
+            true,
+            false,
+            '',
+            samplePubKeyPem,
+          ),
+          isNotNull,
+        );
+
+        // Combining publicKeyPem with expectedIdentity must fail.
+        expect(
+          () => SigstoreVerificationPolicy.create(
+            'https://example.com/id',
+            '',
+            true,
+            false,
+            '',
+            samplePubKeyPem,
+          ),
+          throwsA(equals(SigstoreError.verificationFailed)),
+        );
+
+        // Combining publicKeyPem with expectedIssuer must fail.
+        expect(
+          () => SigstoreVerificationPolicy.create(
+            '',
+            'https://token.actions.githubusercontent.com',
+            true,
+            false,
+            '',
+            samplePubKeyPem,
+          ),
+          throwsA(equals(SigstoreError.verificationFailed)),
+        );
+      },
+    );
   });
 }
